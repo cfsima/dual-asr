@@ -141,6 +141,26 @@ WHISPER_MODEL_CHOICES: list[str] = [
 
 APPROX_MODEL_SIZES: dict[str, str] = {repo_id: spec.size_label for repo_id, spec in MODEL_SPECS.items()}
 
+# Precision / quantization options for onnx-asr models (Pianissimo-sv & Parakeet TDT).
+ONNX_QUANT_INFO: dict[str, tuple[str, str]] = {
+    "fp16": (
+        "16-bit float (~1.28 GB)",
+        "Best for GPU (CUDA). Nearly identical accuracy to fp32 at half the download size.",
+    ),
+    "int8": (
+        "8-bit integer (~660 MB)",
+        "Best for CPU. ~2× faster than fp16 on CPU with very small accuracy loss (typically ~0.1–0.2% WER).",
+    ),
+    "int4": (
+        "4-bit integer (~515 MB)",
+        "Smallest download and memory footprint for tight hardware; slightly lower accuracy and often slower than int8 on CPU.",
+    ),
+    "fp32": (
+        "32-bit float (~2.56 GB)",
+        "Full reference precision. Highest memory/download size and slowest on CPU; rarely needed over fp16.",
+    ),
+}
+
 
 @dataclass(frozen=True)
 class LanguageRoute:

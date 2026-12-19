@@ -16,6 +16,7 @@ from dual_asr import run_pipeline
 from dual_asr_config import (
     DEFAULT_HF_HOME,
     LANGUAGE_ROUTES,
+    ONNX_QUANT_INFO,
     ONNX_VENV_PYTHON,
     WHISPER_MODEL_CHOICES,
     WHISPER_VENV_PYTHON,
@@ -85,7 +86,7 @@ class ToolTip:
             borderwidth=1,
             padx=8,
             pady=5,
-            wraplength=420,
+            wraplength=480,
             font=("Segoe UI", 9),
         )
         label.pack()
@@ -205,12 +206,17 @@ class DualAsrApp:
         self.whisper_info_btn.grid(row=1, column=2, padx=(0, 8), pady=4)
         self.whisper_status_lbl = ttk.Label(models_lf, textvariable=self.whisper_status_var, foreground="#2a6b2a")
         self.whisper_status_lbl.grid(row=1, column=3, sticky="w", pady=4)
-        ttk.Combobox(
+        self.whisper_dev_cb = ttk.Combobox(
             models_lf, textvariable=self.whisper_device_var, values=["cuda", "cpu"], state="readonly", width=6
-        ).grid(row=1, column=4, sticky="e", padx=(8, 0), pady=4)
+        )
+        self.whisper_dev_cb.grid(row=1, column=4, sticky="e", padx=(8, 0), pady=4)
 
         ToolTip(self.whisper_cb, lambda: self._tooltip_text(self.whisper_model_var.get().strip(), "whisper"))
         ToolTip(self.whisper_info_btn, lambda: self._tooltip_text(self.whisper_model_var.get().strip(), "whisper"))
+        ToolTip(
+            self.whisper_dev_cb,
+            lambda: "Device for Whisper (faster-whisper):\ncuda = NVIDIA GPU (much faster)\ncpu = system processor (slower fallback, uses int8 automatically).",
+        )
 
         # Secondary ONNX row
         self.sec_check = ttk.Checkbutton(models_lf, text="Second witness (ONNX)", variable=self.use_secondary_var)
@@ -237,25 +243,67 @@ class DualAsrApp:
         )
         self.sec_dev_cb.grid(row=2, column=4, sticky="e", padx=(8, 0), pady=4)
 
+        ToolTip(self.sec_quant_cb, self._onnx_quant_tooltip_text)
         ToolTip(self.sec_status_lbl, lambda: self._tooltip_text(get_route(self._lang_code()).secondary_model or "", "onnx"))
         ToolTip(self.sec_info_btn, lambda: self._tooltip_text(get_route(self._lang_code()).secondary_model or "", "onnx"))
+        ToolTip(
+            self.sec_dev_cb,
+            lambda: "Device for ONNX second witness (onnx-asr):\ncuda = NVIDIA GPU (CUDA 13, fastest — pair with fp16)\ncpu = system processor (pair with int8 for ~2× faster CPU speed).",
+        )
 
         # --- Options ---
-        opts_lf = ttk.LabelFrame(outer, text="Options", padding=10)
+        opts_lf = ttk.LabelFrame(outer, text="Options (hover any option for details)", padding=10)
         opts_lf.grid(row=2, column=0, sticky="ew", pady=(0, 8))
         opts_lf.columnconfigure(1, weight=1)
 
-        ttk.Label(opts_lf, text="Whisper prompt / names:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-        ttk.Entry(opts_lf, textvariable=self.prompt_var).grid(row=0, column=1, columnspan=3, sticky="ew", pady=3)
+        prompt_lbl = ttk.Label(opts_lf, text="Whisper prompt / names:")
+        prompt_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        prompt_entry = ttk.Entry(opts_lf, textvariable=self.prompt_var)
+        prompt_entry.grid(row=0, column=1, columnspan=3, sticky="ew", pady=3)
+        prompt_tip = (
+            "Optional initial_prompt passed to Whisper only (ignored by ONNX models).\n"
+            "List key names, acronyms, clubs, or domain jargon to bias spelling from the start.\n"
+            "Keep it short and natural, e.g.: Uppsala, IK Sirius, UNT, Bengt Ågerup."
+        )
+        ToolTip(prompt_lbl, lambda: prompt_tip)
+        ToolTip(prompt_entry, lambda: prompt_tip)
 
         flags_row = ttk.Frame(opts_lf)
         flags_row.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(flags_row, text="Silero VAD filter", variable=self.vad_var).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(flags_row, text="Anti-loop (no prev-text carry)", variable=self.anti_loop_var).pack(
-            side=tk.LEFT, padx=(0, 14)
+        vad_cb = ttk.Checkbutton(flags_row, text="Silero VAD filter", variable=self.vad_var)
+        vad_cb.pack(side=tk.LEFT, padx=(0, 14))
+        ToolTip(
+            vad_cb,
+            lambda: "Silero Voice Activity Detection (Whisper).\n"
+            "Filters out silence, applause, and non-speech before transcription.\n"
+            "Recommended ON — helps prevent hallucinations over quiet or noisy endings.",
         )
-        ttk.Checkbutton(flags_row, text="Comparison report", variable=self.compare_var).pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Checkbutton(flags_row, text="Proofreading prompt bundle", variable=self.bundle_var).pack(side=tk.LEFT)
+
+        anti_loop_cb = ttk.Checkbutton(flags_row, text="Anti-loop (no prev-text carry)", variable=self.anti_loop_var)
+        anti_loop_cb.pack(side=tk.LEFT, padx=(0, 14))
+        ToolTip(
+            anti_loop_cb,
+            lambda: "Sets condition_on_previous_text=False in faster-whisper.\n"
+            "Stops Whisper from latching onto a previous sentence and repeating it in a loop.\n"
+            "Recommended ON (slight trade-off: less cross-segment style/punctuation continuity).",
+        )
+
+        compare_cb = ttk.Checkbutton(flags_row, text="Comparison report", variable=self.compare_var)
+        compare_cb.pack(side=tk.LEFT, padx=(0, 14))
+        ToolTip(
+            compare_cb,
+            lambda: "Writes comparison_report.md in the output folder.\n"
+            "Summarizes runtime, speed (RTFx), segment/word counts, most-repeated line check,\n"
+            "and word-level agreement (SequenceMatcher) across all transcript outputs.",
+        )
+
+        bundle_cb = ttk.Checkbutton(flags_row, text="Proofreading prompt bundle", variable=self.bundle_var)
+        bundle_cb.pack(side=tk.LEFT)
+        ToolTip(
+            bundle_cb,
+            lambda: "Writes proofreading_prompt.md bundling primary (+ secondary) transcripts\n"
+            "with conservative proofreading instructions so you can paste it into any external/cloud LLM.",
+        )
 
         # --- Proofreading LLM (optional) ---
         llm_lf = ttk.LabelFrame(outer, text="Proofreading LLM (optional — local Ollama or OpenAI-compatible server)", padding=10)
@@ -264,14 +312,30 @@ class DualAsrApp:
 
         top_llm = ttk.Frame(llm_lf)
         top_llm.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 4))
-        ttk.Checkbutton(top_llm, text="Run LLM proofreading after transcription", variable=self.run_llm_var).pack(
-            side=tk.LEFT, padx=(0, 14)
+        run_llm_cb = ttk.Checkbutton(top_llm, text="Run LLM proofreading after transcription", variable=self.run_llm_var)
+        run_llm_cb.pack(side=tk.LEFT, padx=(0, 14))
+        ToolTip(
+            run_llm_cb,
+            lambda: "Automatically runs chunked LLM proofreading once ASR completes,\n"
+            "writing final_proofread.txt (requires a reachable Ollama or OpenAI-compatible server).",
         )
-        ttk.Checkbutton(top_llm, text="Auto-export final_proofread.srt", variable=self.llm_srt_var).pack(
-            side=tk.LEFT, padx=(0, 14)
+        llm_srt_cb = ttk.Checkbutton(top_llm, text="Auto-export final_proofread.srt", variable=self.llm_srt_var)
+        llm_srt_cb.pack(side=tk.LEFT, padx=(0, 14))
+        ToolTip(
+            llm_srt_cb,
+            lambda: "Aligns final_proofread.txt back onto the primary .json segment timestamps\n"
+            "to produce a proofread subtitle file (final_proofread.srt).",
         )
-        ttk.Label(top_llm, text="Chunk (min):").pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Spinbox(top_llm, from_=2, to=20, textvariable=self.llm_chunk_var, width=4).pack(side=tk.LEFT)
+        chunk_lbl = ttk.Label(top_llm, text="Chunk (min):")
+        chunk_lbl.pack(side=tk.LEFT, padx=(0, 4))
+        chunk_spin = ttk.Spinbox(top_llm, from_=2, to=20, textvariable=self.llm_chunk_var, width=4)
+        chunk_spin.pack(side=tk.LEFT)
+        chunk_tip = (
+            "Audio duration sent to the LLM per request (default: 6 min).\n"
+            "Use shorter chunks (3–4 min) for smaller 3B–4B models to avoid dropped lines or context overflow."
+        )
+        ToolTip(chunk_lbl, lambda: chunk_tip)
+        ToolTip(chunk_spin, lambda: chunk_tip)
 
         ttk.Label(llm_lf, text="Backend:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
         backend_cb = ttk.Combobox(
@@ -340,6 +404,15 @@ class DualAsrApp:
 
     def _lang_code(self) -> str:
         return self.lang_var.get().split(" — ", 1)[0].strip()
+
+    def _onnx_quant_tooltip_text(self) -> str:
+        selected = self.secondary_quant_var.get()
+        lines = [f"ONNX precision / quantization (selected: {selected}):"]
+        for key in ("fp16", "int8", "int4", "fp32"):
+            label, desc = ONNX_QUANT_INFO[key]
+            marker = "▸ " if key == selected else "  "
+            lines.append(f"{marker}{key} — {label}: {desc}")
+        return "\n".join(lines)
 
     def _llm_backend_key(self) -> str:
         return self.llm_backend_var.get().split(" — ", 1)[0].strip()
