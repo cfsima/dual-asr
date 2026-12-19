@@ -7,29 +7,98 @@ import queue
 import subprocess
 import threading
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Callable
 
 from dual_asr import run_pipeline
 from dual_asr_config import (
     DEFAULT_HF_HOME,
     LANGUAGE_ROUTES,
     ONNX_VENV_PYTHON,
+    WHISPER_MODEL_CHOICES,
     WHISPER_VENV_PYTHON,
     approx_size,
+    get_model_spec,
     get_route,
     is_onnx_cached,
     is_whisper_cached,
+    model_hf_url,
+    resolve_whisper_repo,
 )
 from export_proofread_srt import align_and_export
+
+
+class ToolTip:
+    """Simple hover tooltip for tkinter/ttk widgets (zero external deps)."""
+
+    def __init__(self, widget: tk.Widget, text_fn: Callable[[], str], delay_ms: int = 350) -> None:
+        self.widget = widget
+        self.text_fn = text_fn
+        self.delay_ms = delay_ms
+        self._after_id: str | None = None
+        self._tip_win: tk.Toplevel | None = None
+
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _event=None) -> None:
+        self._cancel()
+        self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def _show(self) -> None:
+        text = self.text_fn().strip()
+        if not text:
+            return
+        self._hide()
+        x = self.widget.winfo_rootx() + 18
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        win = tk.Toplevel(self.widget)
+        win.wm_overrideredirect(True)
+        win.wm_geometry(f"+{x}+{y}")
+        label = tk.Label(
+            win,
+            text=text,
+            justify=tk.LEFT,
+            background="#ffffe8",
+            foreground="#1f1f1f",
+            relief=tk.SOLID,
+            borderwidth=1,
+            padx=8,
+            pady=5,
+            wraplength=420,
+            font=("Segoe UI", 9),
+        )
+        label.pack()
+        self._tip_win = win
+
+    def _hide(self, _event=None) -> None:
+        self._cancel()
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except tk.TclError:
+                pass
+            self._tip_win = None
 
 
 class DualAsrApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("dual-asr — Local Speech-to-Text")
-        self.root.geometry("860x680")
-        self.root.minsize(760, 560)
+        self.root.geometry("960x700")
+        self.root.minsize(840, 580)
 
         self.log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.worker_thread: threading.Thread | None = None
@@ -95,33 +164,39 @@ class DualAsrApp:
         ttk.Button(files_lf, text="Browse...", command=self._browse_hf_home).grid(row=2, column=2, padx=(6, 0), pady=3)
 
         # --- Language & Models ---
-        models_lf = ttk.LabelFrame(outer, text="Language & Models (downloaded on demand)", padding=10)
+        models_lf = ttk.LabelFrame(outer, text="Language & Models (hover or click ? for model info)", padding=10)
         models_lf.grid(row=1, column=0, sticky="ew", pady=(0, 8))
-        models_lf.columnconfigure(2, weight=1)
+        models_lf.columnconfigure(3, weight=1)
 
         ttk.Label(models_lf, text="Language:").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        lang_cb = ttk.Combobox(models_lf, textvariable=self.lang_var, values=self.lang_choices, state="readonly", width=28)
-        lang_cb.grid(row=0, column=1, columnspan=2, sticky="w", pady=4)
+        lang_cb = ttk.Combobox(models_lf, textvariable=self.lang_var, values=self.lang_choices, state="readonly", width=32)
+        lang_cb.grid(row=0, column=1, columnspan=3, sticky="w", pady=4)
         lang_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_language_change())
 
         # Primary Whisper row
         ttk.Checkbutton(models_lf, text="Primary (Whisper)", variable=self.use_whisper_var).grid(
-            row=1, column=0, sticky="w", pady=4
+            row=1, column=0, sticky="w", pady=4, padx=(0, 8)
         )
-        w_models = ["KBLab/kb-whisper-large", "large-v3", "large-v3-turbo", "medium"]
-        ttk.Combobox(models_lf, textvariable=self.whisper_model_var, values=w_models, width=28).grid(
-            row=1, column=1, sticky="w", padx=(0, 8), pady=4
+        self.whisper_cb = ttk.Combobox(
+            models_lf, textvariable=self.whisper_model_var, values=WHISPER_MODEL_CHOICES, width=42
         )
-        ttk.Label(models_lf, textvariable=self.whisper_status_var, foreground="#2a6b2a").grid(
-            row=1, column=2, sticky="w", pady=4
+        self.whisper_cb.grid(row=1, column=1, sticky="w", padx=(0, 4), pady=4)
+        self.whisper_info_btn = ttk.Button(
+            models_lf, text="?", width=3, command=lambda: self._show_model_modal(self.whisper_model_var.get().strip(), "whisper")
         )
+        self.whisper_info_btn.grid(row=1, column=2, padx=(0, 8), pady=4)
+        self.whisper_status_lbl = ttk.Label(models_lf, textvariable=self.whisper_status_var, foreground="#2a6b2a")
+        self.whisper_status_lbl.grid(row=1, column=3, sticky="w", pady=4)
         ttk.Combobox(
             models_lf, textvariable=self.whisper_device_var, values=["cuda", "cpu"], state="readonly", width=6
-        ).grid(row=1, column=3, sticky="e", pady=4)
+        ).grid(row=1, column=4, sticky="e", padx=(8, 0), pady=4)
+
+        ToolTip(self.whisper_cb, lambda: self._tooltip_text(self.whisper_model_var.get().strip(), "whisper"))
+        ToolTip(self.whisper_info_btn, lambda: self._tooltip_text(self.whisper_model_var.get().strip(), "whisper"))
 
         # Secondary ONNX row
         self.sec_check = ttk.Checkbutton(models_lf, text="Second witness (ONNX)", variable=self.use_secondary_var)
-        self.sec_check.grid(row=2, column=0, sticky="w", pady=4)
+        self.sec_check.grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
         self.sec_quant_cb = ttk.Combobox(
             models_lf,
             textvariable=self.secondary_quant_var,
@@ -129,14 +204,23 @@ class DualAsrApp:
             state="readonly",
             width=7,
         )
-        self.sec_quant_cb.grid(row=2, column=1, sticky="w", padx=(0, 8), pady=4)
-        ttk.Label(models_lf, textvariable=self.secondary_status_var, foreground="#2a6b2a").grid(
-            row=2, column=2, sticky="w", pady=4
+        self.sec_quant_cb.grid(row=2, column=1, sticky="w", padx=(0, 4), pady=4)
+        self.sec_info_btn = ttk.Button(
+            models_lf,
+            text="?",
+            width=3,
+            command=lambda: self._show_model_modal(get_route(self._lang_code()).secondary_model or "", "onnx"),
         )
+        self.sec_info_btn.grid(row=2, column=2, padx=(0, 8), pady=4)
+        self.sec_status_lbl = ttk.Label(models_lf, textvariable=self.secondary_status_var, foreground="#2a6b2a")
+        self.sec_status_lbl.grid(row=2, column=3, sticky="w", pady=4)
         self.sec_dev_cb = ttk.Combobox(
             models_lf, textvariable=self.secondary_device_var, values=["cuda", "cpu"], state="readonly", width=6
         )
-        self.sec_dev_cb.grid(row=2, column=3, sticky="e", pady=4)
+        self.sec_dev_cb.grid(row=2, column=4, sticky="e", padx=(8, 0), pady=4)
+
+        ToolTip(self.sec_status_lbl, lambda: self._tooltip_text(get_route(self._lang_code()).secondary_model or "", "onnx"))
+        ToolTip(self.sec_info_btn, lambda: self._tooltip_text(get_route(self._lang_code()).secondary_model or "", "onnx"))
 
         # --- Options ---
         opts_lf = ttk.LabelFrame(outer, text="Options", padding=10)
@@ -183,6 +267,90 @@ class DualAsrApp:
     def _lang_code(self) -> str:
         return self.lang_var.get().split(" — ", 1)[0].strip()
 
+    def _tooltip_text(self, model_id: str, kind: str) -> str:
+        if not model_id:
+            return "No default ONNX second-witness model is configured for this language."
+        spec = get_model_spec(model_id)
+        if not spec:
+            return f"Custom model: {model_id}\nClick ? for details."
+        return (
+            f"{spec.display_name}\n"
+            f"Repo: {spec.repo_id}\n"
+            f"Size: {spec.size_label}\n"
+            f"{spec.summary}\n"
+            f"(Click ? for full info)"
+        )
+
+    def _show_model_modal(self, model_id: str, kind: str) -> None:
+        if not model_id:
+            messagebox.showinfo(
+                "Model Info",
+                "No default ONNX second-witness model is configured for the selected language.\n\n"
+                "You can still run the primary Whisper model (with VAD and anti-loop enabled).",
+            )
+            return
+        hf_home = Path(self.hf_home_var.get().strip() or str(DEFAULT_HF_HOME))
+        spec = get_model_spec(model_id)
+        if kind == "whisper":
+            cached = is_whisper_cached(model_id, hf_home)
+            subcache = hf_home / "faster-whisper"
+        else:
+            quant = self.secondary_quant_var.get()
+            cached = is_onnx_cached(model_id, quant, hf_home)
+            subcache = hf_home / "hub"
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Model Info — {spec.display_name if spec else model_id}")
+        win.transient(self.root)
+        win.grab_set()
+        win.resizable(False, False)
+
+        frame = ttk.Frame(win, padding=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        rows = (
+            [
+                ("Name", spec.display_name),
+                ("Hugging Face Repo", spec.repo_id),
+                ("Engine", spec.engine),
+                ("Developer", spec.developer),
+                ("Architecture", spec.architecture),
+                ("Languages", spec.languages),
+                ("Download Size", spec.size_label),
+                ("Cache Status", f"{'Cached locally' if cached else 'Not downloaded yet (will download on demand)'}"),
+                ("Cache Folder", str(subcache)),
+                ("Summary", spec.summary),
+                ("Notes", spec.notes),
+            ]
+            if spec
+            else [
+                ("Model ID", model_id),
+                ("Engine", "faster-whisper" if kind == "whisper" else "onnx-asr"),
+                ("Cache Status", f"{'Cached locally' if cached else 'Not downloaded yet'}"),
+                ("Cache Folder", str(subcache)),
+                ("Summary", "Custom Hugging Face model ID."),
+            ]
+        )
+
+        for r_idx, (label, value) in enumerate(rows):
+            ttk.Label(frame, text=f"{label}:", font=("Segoe UI", 9, "bold")).grid(
+                row=r_idx, column=0, sticky="nw", padx=(0, 10), pady=3
+            )
+            ttk.Label(frame, text=value, wraplength=420, justify=tk.LEFT).grid(
+                row=r_idx, column=1, sticky="w", pady=3
+            )
+
+        btns = ttk.Frame(frame)
+        btns.grid(row=len(rows), column=0, columnspan=2, sticky="e", pady=(12, 0))
+        url = model_hf_url(model_id)
+        ttk.Button(btns, text="Open on Hugging Face", command=lambda: webbrowser.open(url)).pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side=tk.LEFT)
+
+        win.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, px)}+{max(0, py)}")
+
     def _on_language_change(self) -> None:
         route = get_route(self._lang_code())
         self.whisper_model_var.set(route.whisper_model)
@@ -190,22 +358,25 @@ class DualAsrApp:
             self.sec_check.configure(state=tk.NORMAL)
             self.sec_quant_cb.configure(state="readonly")
             self.sec_dev_cb.configure(state="readonly")
+            self.sec_info_btn.configure(state=tk.NORMAL)
             self.use_secondary_var.set(True)
         else:
             self.use_secondary_var.set(False)
             self.sec_check.configure(state=tk.DISABLED)
             self.sec_quant_cb.configure(state=tk.DISABLED)
             self.sec_dev_cb.configure(state=tk.DISABLED)
+            self.sec_info_btn.configure(state=tk.NORMAL)
         self._refresh_cache_labels()
 
     def _refresh_cache_labels(self) -> None:
         hf_home = Path(self.hf_home_var.get().strip() or str(DEFAULT_HF_HOME))
         w_model = self.whisper_model_var.get().strip()
         if w_model:
-            if is_whisper_cached(w_model, hf_home):
+            resolved = resolve_whisper_repo(w_model)
+            if is_whisper_cached(resolved, hf_home):
                 self.whisper_status_var.set("Cached")
             else:
-                self.whisper_status_var.set(f"Will download ({approx_size(w_model)})")
+                self.whisper_status_var.set(f"Will download — {approx_size(resolved)}")
         else:
             self.whisper_status_var.set("")
 
@@ -213,10 +384,10 @@ class DualAsrApp:
         if route.secondary_model:
             quant = self.secondary_quant_var.get()
             if is_onnx_cached(route.secondary_model, quant, hf_home):
-                self.secondary_status_var.set(f"{route.secondary_label} — Cached")
+                self.secondary_status_var.set(f"{route.secondary_model} — Cached")
             else:
                 self.secondary_status_var.set(
-                    f"{route.secondary_label} — Will download ({approx_size(route.secondary_model)})"
+                    f"{route.secondary_model} — Will download — {approx_size(route.secondary_model)}"
                 )
         else:
             self.secondary_status_var.set(route.secondary_label)

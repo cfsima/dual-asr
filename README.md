@@ -19,10 +19,10 @@ Models are **downloaded on demand** into `.cache/hf` (keeping `C:` clear when st
 
 | Language | Primary (`.venv`, CUDA 12) | Second witness (`.venv-pianissimo`, CUDA 13) |
 | --- | --- | --- |
-| **Swedish (`sv`)** | `KBLab/kb-whisper-large` | `KlangAI/pianissimo-sv-onnx` |
-| **English (`en`)** | `large-v3-turbo` | `nemo-parakeet-tdt-0.6b-v2` |
-| **Danish, German, Spanish, Finnish, French, Italian, Dutch, Polish, Portuguese** | `large-v3` | `nemo-parakeet-tdt-0.6b-v3` |
-| **Auto-detect / Norwegian (`nb`, `nn`) / other** | `large-v3` | *(single-model mode until ONNX exports are available)* |
+| **Swedish (`sv`)** | `KBLab/kb-whisper-large` (~3.1 GB) | `KlangAI/pianissimo-sv-onnx` (~1.28 GB fp16 / ~660 MB int8) |
+| **English (`en`)** | `mobiuslabsgmbh/faster-whisper-large-v3-turbo` (~1.6 GB) | `istupakov/parakeet-tdt-0.6b-v2-onnx` (~1.3 GB fp16 / ~660 MB int8) |
+| **Danish, German, Spanish, Finnish, French, Italian, Dutch, Polish, Portuguese** | `Systran/faster-whisper-large-v3` (~3.1 GB) | `istupakov/parakeet-tdt-0.6b-v3-onnx` (~1.3 GB fp16 / ~660 MB int8) |
+| **Auto-detect / Norwegian (`nb`, `nn`) / other** | `Systran/faster-whisper-large-v3` (~3.1 GB) | *(single-model mode until ONNX exports are available)* |
 
 ## Requirements
 

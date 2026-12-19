@@ -20,7 +20,11 @@ from dual_asr_config import (
     get_route,
     is_onnx_cached,
     is_whisper_cached,
+    onnx_runtime_name,
+    resolve_onnx_repo,
+    resolve_whisper_repo,
     whisper_prefix,
+    whisper_runtime_name,
     write_proofreading_prompt,
 )
 
@@ -87,8 +91,10 @@ def run_pipeline(
         raise FileNotFoundError(f"Audio file not found: {audio}")
 
     route = get_route(language)
-    w_model = whisper_model or route.whisper_model
-    s_model = secondary_model if secondary_model is not None else route.secondary_model
+    w_model = resolve_whisper_repo(whisper_model or route.whisper_model)
+    w_runtime = whisper_runtime_name(w_model)
+    s_model = resolve_onnx_repo(secondary_model) if secondary_model is not None else route.secondary_model
+    s_runtime = onnx_runtime_name(s_model) if s_model else None
     s_prefix = route.secondary_prefix if secondary_model is None else "secondary"
     cache_home = (hf_home or DEFAULT_HF_HOME).resolve()
 
@@ -125,7 +131,7 @@ def run_pipeline(
             "--prefix",
             w_prefix,
             "--model",
-            w_model,
+            w_runtime,
             "--language",
             language,
             "--device",
@@ -167,7 +173,7 @@ def run_pipeline(
             "--prefix",
             s_prefix,
             "--model",
-            s_model,
+            s_runtime,
             "--quantization",
             secondary_quant,
             "--device",

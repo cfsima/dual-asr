@@ -1,4 +1,4 @@
-"""Shared model routing, cache inspection, and audio preparation for dual-asr."""
+"""Shared model routing, model metadata, cache inspection, and audio preparation for dual-asr."""
 
 from __future__ import annotations
 
@@ -13,30 +13,133 @@ DEFAULT_HF_HOME = ROOT / ".cache" / "hf"
 WHISPER_VENV_PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 ONNX_VENV_PYTHON = ROOT / ".venv-pianissimo" / "Scripts" / "python.exe"
 
-# Approximate download sizes shown in the GUI/CLI before first-time downloads.
-APPROX_MODEL_SIZES: dict[str, str] = {
-    "KBLab/kb-whisper-large": "~3.1 GB",
-    "large-v3": "~3.1 GB",
-    "large-v3-turbo": "~1.6 GB",
-    "medium": "~1.5 GB",
-    "KlangAI/pianissimo-sv-onnx": "~1.3 GB (fp16) / ~660 MB (int8)",
-    "nemo-parakeet-tdt-0.6b-v3": "~1.3 GB (fp16) / ~660 MB (int8)",
-    "nemo-parakeet-tdt-0.6b-v2": "~1.3 GB (fp16) / ~660 MB (int8)",
+
+@dataclass(frozen=True)
+class ModelSpec:
+    repo_id: str
+    display_name: str
+    engine: str  # "faster-whisper" or "onnx-asr"
+    runtime_name: str  # Identifier passed directly to faster-whisper / onnx-asr
+    developer: str
+    architecture: str
+    languages: str
+    size_label: str
+    summary: str
+    notes: str
+
+
+# Explicit Hugging Face repository IDs as canonical keys so UI/docs never show ambiguous short names.
+MODEL_SPECS: dict[str, ModelSpec] = {
+    "KBLab/kb-whisper-large": ModelSpec(
+        repo_id="KBLab/kb-whisper-large",
+        display_name="KB-Whisper Large (Swedish)",
+        engine="faster-whisper",
+        runtime_name="KBLab/kb-whisper-large",
+        developer="KBLab (National Library of Sweden)",
+        architecture="Whisper large-v3 fine-tune (CTranslate2)",
+        languages="Swedish (sv)",
+        size_label="~3.1 GB (CT2 model.bin)",
+        summary="Best overall accuracy for Swedish speech — fine-tuned on 50,000+ hours of Swedish audio.",
+        notes="Official KBLab CTranslate2 checkpoint. Pair with VAD and anti-looping on noisy recordings.",
+    ),
+    "Systran/faster-whisper-large-v3": ModelSpec(
+        repo_id="Systran/faster-whisper-large-v3",
+        display_name="Whisper large-v3 (OpenAI, CT2)",
+        engine="faster-whisper",
+        runtime_name="large-v3",
+        developer="OpenAI (converted by Systran)",
+        architecture="Whisper large-v3 (CTranslate2)",
+        languages="~99 languages + auto-detect",
+        size_label="~3.1 GB (CT2)",
+        summary="Strongest general-purpose multilingual Whisper checkpoint for non-Swedish audio.",
+        notes="Use this when language is auto-detect, Norwegian, Danish, German, French, etc.",
+    ),
+    "mobiuslabsgmbh/faster-whisper-large-v3-turbo": ModelSpec(
+        repo_id="mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        display_name="Whisper large-v3-turbo (OpenAI, CT2)",
+        engine="faster-whisper",
+        runtime_name="large-v3-turbo",
+        developer="OpenAI (converted by mobiuslabsgmbh)",
+        architecture="Whisper large-v3-turbo (pruned decoder, CT2)",
+        languages="~99 languages (strongest on English & major EU languages)",
+        size_label="~1.6 GB (CT2)",
+        summary="Much faster and smaller than large-v3 with near-identical quality on English.",
+        notes="Default primary model for English; can be slower/weaker than KB-Whisper on Swedish.",
+    ),
+    "Systran/faster-whisper-medium": ModelSpec(
+        repo_id="Systran/faster-whisper-medium",
+        display_name="Whisper medium (OpenAI, CT2)",
+        engine="faster-whisper",
+        runtime_name="medium",
+        developer="OpenAI (converted by Systran)",
+        architecture="Whisper medium (CTranslate2)",
+        languages="~99 languages",
+        size_label="~1.5 GB (CT2)",
+        summary="Lighter multilingual Whisper baseline — mainly useful on lower-VRAM/CPU machines.",
+        notes="Significantly weaker than KB-Whisper Large on Swedish idioms and proper nouns.",
+    ),
+    "KlangAI/pianissimo-sv-onnx": ModelSpec(
+        repo_id="KlangAI/pianissimo-sv-onnx",
+        display_name="Klang Pianissimo-sv (ONNX)",
+        engine="onnx-asr",
+        runtime_name="KlangAI/pianissimo-sv-onnx",
+        developer="Klang AI",
+        architecture="FastConformer-TDT (~600M, fine-tuned from NVIDIA Parakeet v3)",
+        languages="Swedish (sv)",
+        size_label="~1.28 GB (fp16) / ~660 MB (int8) / ~515 MB (int4) / ~2.56 GB (fp32)",
+        summary="Blazing-fast non-Whisper Swedish model (~71× realtime on RTX 3090); avoids Whisper repetition loops.",
+        notes="Ideal second witness alongside KB-Whisper Large. Runs in .venv-pianissimo (CUDA 13 ONNX Runtime).",
+    ),
+    "istupakov/parakeet-tdt-0.6b-v3-onnx": ModelSpec(
+        repo_id="istupakov/parakeet-tdt-0.6b-v3-onnx",
+        display_name="NVIDIA Parakeet TDT 0.6B v3 (ONNX)",
+        engine="onnx-asr",
+        runtime_name="nemo-parakeet-tdt-0.6b-v3",
+        developer="NVIDIA (ONNX export by istupakov)",
+        architecture="FastConformer-TDT (~600M)",
+        languages="25 European languages (da, de, es, fi, fr, it, nl, pl, pt, sv, ...)",
+        size_label="~1.3 GB (fp16) / ~660 MB (int8)",
+        summary="Very fast non-Whisper European ASR model for cross-checking Whisper outputs.",
+        notes="Runs in .venv-pianissimo (CUDA 13). For Swedish, prefer KlangAI/pianissimo-sv-onnx instead.",
+    ),
+    "istupakov/parakeet-tdt-0.6b-v2-onnx": ModelSpec(
+        repo_id="istupakov/parakeet-tdt-0.6b-v2-onnx",
+        display_name="NVIDIA Parakeet TDT 0.6B v2 (ONNX)",
+        engine="onnx-asr",
+        runtime_name="nemo-parakeet-tdt-0.6b-v2",
+        developer="NVIDIA (ONNX export by istupakov)",
+        architecture="FastConformer-TDT (~600M)",
+        languages="English (en)",
+        size_label="~1.3 GB (fp16) / ~660 MB (int8)",
+        summary="Fast, accurate English-focused FastConformer-TDT model.",
+        notes="Default second witness for English alongside Whisper large-v3-turbo.",
+    ),
 }
 
-# Whisper model aliases -> Hugging Face repo IDs used by faster-whisper.
-WHISPER_REPO_MAP: dict[str, str] = {
+# Short-name aliases kept for CLI convenience / backward compatibility.
+WHISPER_ALIASES: dict[str, str] = {
+    "kb-whisper-large": "KBLab/kb-whisper-large",
     "large-v3": "Systran/faster-whisper-large-v3",
     "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
     "medium": "Systran/faster-whisper-medium",
 }
 
-# onnx-asr model aliases -> Hugging Face repo IDs for cache detection.
-ONNX_REPO_MAP: dict[str, str] = {
-    "KlangAI/pianissimo-sv-onnx": "KlangAI/pianissimo-sv-onnx",
+ONNX_ALIASES: dict[str, str] = {
+    "pianissimo-sv": "KlangAI/pianissimo-sv-onnx",
     "nemo-parakeet-tdt-0.6b-v3": "istupakov/parakeet-tdt-0.6b-v3-onnx",
     "nemo-parakeet-tdt-0.6b-v2": "istupakov/parakeet-tdt-0.6b-v2-onnx",
 }
+
+# Convenience maps with explicit repo IDs.
+WHISPER_MODEL_CHOICES: list[str] = [
+    "KBLab/kb-whisper-large",
+    "Systran/faster-whisper-large-v3",
+    "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "Systran/faster-whisper-medium",
+]
+
+APPROX_MODEL_SIZES: dict[str, str] = {repo_id: spec.size_label for repo_id, spec in MODEL_SPECS.items()}
 
 
 @dataclass(frozen=True)
@@ -49,44 +152,96 @@ class LanguageRoute:
     secondary_label: str
 
 
-# Supported language presets. Swedish uses the dedicated KB-Whisper + Pianissimo pair;
-# major European languages pair Whisper with Parakeet TDT v3 (or v2 for English).
 LANGUAGE_ROUTES: dict[str, LanguageRoute] = {
-    "auto": LanguageRoute("auto", "Auto-detect", "large-v3", None, "secondary", "None (auto mode)"),
+    "auto": LanguageRoute(
+        "auto", "Auto-detect", "Systran/faster-whisper-large-v3", None, "secondary", "None (auto mode)"
+    ),
     "sv": LanguageRoute(
         "sv",
         "Swedish (sv)",
         "KBLab/kb-whisper-large",
         "KlangAI/pianissimo-sv-onnx",
         "pianissimo_sv",
-        "Pianissimo-sv (ONNX)",
+        "KlangAI/pianissimo-sv-onnx",
     ),
     "en": LanguageRoute(
         "en",
         "English (en)",
-        "large-v3-turbo",
-        "nemo-parakeet-tdt-0.6b-v2",
+        "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+        "istupakov/parakeet-tdt-0.6b-v2-onnx",
         "parakeet_en",
-        "Parakeet TDT v2 (ONNX)",
+        "istupakov/parakeet-tdt-0.6b-v2-onnx",
     ),
-    "da": LanguageRoute("da", "Danish (da)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "de": LanguageRoute("de", "German (de)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "es": LanguageRoute("es", "Spanish (es)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "fi": LanguageRoute("fi", "Finnish (fi)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "fr": LanguageRoute("fr", "French (fr)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "it": LanguageRoute("it", "Italian (it)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "nl": LanguageRoute("nl", "Dutch (nl)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "pl": LanguageRoute("pl", "Polish (pl)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "pt": LanguageRoute("pt", "Portuguese (pt)", "large-v3", "nemo-parakeet-tdt-0.6b-v3", "parakeet_v3", "Parakeet TDT v3 (ONNX)"),
-    "nb": LanguageRoute("nb", "Norwegian Bokmål (nb)", "large-v3", None, "secondary", "None (ONNX pending)"),
-    "nn": LanguageRoute("nn", "Norwegian Nynorsk (nn)", "large-v3", None, "secondary", "None (ONNX pending)"),
+    "da": LanguageRoute(
+        "da", "Danish (da)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "de": LanguageRoute(
+        "de", "German (de)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "es": LanguageRoute(
+        "es", "Spanish (es)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "fi": LanguageRoute(
+        "fi", "Finnish (fi)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "fr": LanguageRoute(
+        "fr", "French (fr)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "it": LanguageRoute(
+        "it", "Italian (it)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "nl": LanguageRoute(
+        "nl", "Dutch (nl)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "pl": LanguageRoute(
+        "pl", "Polish (pl)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "pt": LanguageRoute(
+        "pt", "Portuguese (pt)", "Systran/faster-whisper-large-v3", "istupakov/parakeet-tdt-0.6b-v3-onnx", "parakeet_v3", "istupakov/parakeet-tdt-0.6b-v3-onnx"
+    ),
+    "nb": LanguageRoute(
+        "nb", "Norwegian Bokmål (nb)", "Systran/faster-whisper-large-v3", None, "secondary", "None (ONNX pending)"
+    ),
+    "nn": LanguageRoute(
+        "nn", "Norwegian Nynorsk (nn)", "Systran/faster-whisper-large-v3", None, "secondary", "None (ONNX pending)"
+    ),
 }
+
+
+def resolve_whisper_repo(model_id: str) -> str:
+    return WHISPER_ALIASES.get(model_id.lower(), model_id)
+
+
+def resolve_onnx_repo(model_id: str) -> str:
+    return ONNX_ALIASES.get(model_id.lower(), model_id)
+
+
+def whisper_runtime_name(model_id: str) -> str:
+    repo = resolve_whisper_repo(model_id)
+    spec = MODEL_SPECS.get(repo)
+    return spec.runtime_name if spec else repo
+
+
+def onnx_runtime_name(model_id: str) -> str:
+    repo = resolve_onnx_repo(model_id)
+    spec = MODEL_SPECS.get(repo)
+    return spec.runtime_name if spec else repo
+
+
+def get_model_spec(model_id: str) -> ModelSpec | None:
+    if model_id in MODEL_SPECS:
+        return MODEL_SPECS[model_id]
+    w_repo = resolve_whisper_repo(model_id)
+    if w_repo in MODEL_SPECS:
+        return MODEL_SPECS[w_repo]
+    o_repo = resolve_onnx_repo(model_id)
+    return MODEL_SPECS.get(o_repo)
 
 
 def get_route(lang_code: str) -> LanguageRoute:
     if lang_code in LANGUAGE_ROUTES:
         return LANGUAGE_ROUTES[lang_code]
-    return LanguageRoute(lang_code, f"Other ({lang_code})", "large-v3", None, "secondary", "None")
+    return LanguageRoute(lang_code, f"Other ({lang_code})", "Systran/faster-whisper-large-v3", None, "secondary", "None")
 
 
 def hf_home_path(override: Path | None = None) -> Path:
@@ -101,7 +256,7 @@ def _repo_cache_dir(base: Path, repo_id: str) -> Path:
 
 
 def is_whisper_cached(model_id: str, hf_home: Path | None = None) -> bool:
-    repo_id = WHISPER_REPO_MAP.get(model_id, model_id)
+    repo_id = resolve_whisper_repo(model_id)
     cache_dir = _repo_cache_dir(hf_home_path(hf_home) / "faster-whisper", repo_id)
     if not cache_dir.is_dir():
         return False
@@ -109,7 +264,7 @@ def is_whisper_cached(model_id: str, hf_home: Path | None = None) -> bool:
 
 
 def is_onnx_cached(model_id: str, quantization: str = "fp16", hf_home: Path | None = None) -> bool:
-    repo_id = ONNX_REPO_MAP.get(model_id, model_id)
+    repo_id = resolve_onnx_repo(model_id)
     cache_dir = _repo_cache_dir(hf_home_path(hf_home) / "hub", repo_id)
     if not cache_dir.is_dir():
         return False
@@ -123,14 +278,28 @@ def is_onnx_cached(model_id: str, quantization: str = "fp16", hf_home: Path | No
 
 
 def whisper_prefix(model_id: str) -> str:
-    if "kb-whisper" in model_id.lower():
+    repo = resolve_whisper_repo(model_id).lower()
+    if "kb-whisper" in repo:
         return "kb_whisper_large"
-    safe = model_id.lower().replace("/", "_").replace("-", "_")
+    if "large-v3-turbo" in repo:
+        return "whisper_large_v3_turbo"
+    if "large-v3" in repo:
+        return "whisper_large_v3"
+    if "medium" in repo:
+        return "whisper_medium"
+    safe = repo.replace("/", "_").replace("-", "_")
     return f"whisper_{safe}"
 
 
 def approx_size(model_id: str) -> str:
-    return APPROX_MODEL_SIZES.get(model_id, "varies")
+    spec = get_model_spec(model_id)
+    return spec.size_label if spec else "varies"
+
+
+def model_hf_url(model_id: str) -> str:
+    spec = get_model_spec(model_id)
+    repo = spec.repo_id if spec else model_id
+    return f"https://huggingface.co/{repo}"
 
 
 def probe_wav_16k_mono(audio_path: Path) -> bool:
@@ -139,15 +308,7 @@ def probe_wav_16k_mono(audio_path: Path) -> bool:
         return False
     try:
         proc = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_streams",
-                str(audio_path),
-            ],
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(audio_path)],
             capture_output=True,
             text=True,
             check=True,
@@ -222,23 +383,9 @@ def write_proofreading_prompt(
     if prompt_hint:
         parts.extend(["", f"Domain / vocabulary hint: {prompt_hint}"])
     if primary_txt and primary_txt.is_file():
-        parts.extend(
-            [
-                "",
-                f"## Primary Transcript (`{primary_txt.name}`)",
-                "",
-                primary_txt.read_text(encoding="utf-8").strip(),
-            ]
-        )
+        parts.extend(["", f"## Primary Transcript (`{primary_txt.name}`)", "", primary_txt.read_text(encoding="utf-8").strip()])
     if secondary_txt and secondary_txt.is_file():
-        parts.extend(
-            [
-                "",
-                f"## Secondary Transcript (`{secondary_txt.name}`)",
-                "",
-                secondary_txt.read_text(encoding="utf-8").strip(),
-            ]
-        )
+        parts.extend(["", f"## Secondary Transcript (`{secondary_txt.name}`)", "", secondary_txt.read_text(encoding="utf-8").strip()])
     out_path = out_dir / "proofreading_prompt.md"
     out_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
     return out_path
