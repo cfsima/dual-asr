@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from compare_transcripts import compare_folder
+from proofread_llm import LLM_BACKENDS, proofread_transcript
 from dual_asr_config import (
     DEFAULT_HF_HOME,
     ONNX_VENV_PYTHON,
@@ -75,6 +76,14 @@ def run_pipeline(
     anti_loop: bool = True,
     make_comparison: bool = True,
     make_proofread_prompt: bool = True,
+    run_llm_proofread: bool = False,
+    llm_backend: str = "ollama",
+    llm_url: str | None = None,
+    llm_model: str | None = None,
+    llm_api_key: str | None = None,
+    llm_chunk_minutes: float = 6.0,
+    llm_pull: bool = False,
+    llm_export_srt: bool = True,
     hf_home: Path | None = None,
     log: Callable[[str], None] = print,
     status: Callable[[str], None] | None = None,
@@ -208,6 +217,35 @@ def run_pipeline(
         )
         log(f"Saved proofreading prompt bundle: {prompt_path}")
 
+    proofread_result: dict | None = None
+    if run_llm_proofread and (primary_txt or secondary_txt):
+        if stop_requested and stop_requested():
+            return {"cancelled": True}
+        primary_json = primary_txt.with_suffix(".json") if primary_txt else None
+        secondary_json = secondary_txt.with_suffix(".json") if secondary_txt else None
+        url = llm_url or LLM_BACKENDS[llm_backend].default_url
+        proofread_result = proofread_transcript(
+            out_dir=out_dir,
+            backend=llm_backend,
+            base_url=url,
+            model=llm_model or "",
+            primary_json=primary_json,
+            primary_txt=primary_txt,
+            secondary_json=secondary_json,
+            secondary_txt=secondary_txt,
+            language=language,
+            prompt_hint=prompt,
+            chunk_minutes=llm_chunk_minutes,
+            api_key=llm_api_key,
+            auto_pull=llm_pull,
+            export_srt=llm_export_srt,
+            log=log,
+            status=status,
+            stop_requested=stop_requested,
+        )
+        if proofread_result.get("cancelled"):
+            return {"cancelled": True}
+
     set_status("Done")
     return {
         "cancelled": False,
@@ -216,6 +254,7 @@ def run_pipeline(
         "secondary_txt": secondary_txt,
         "report": report_path,
         "proofreading_prompt": prompt_path,
+        "proofread": proofread_result,
         "out_dir": out_dir,
     }
 
@@ -238,6 +277,14 @@ def main() -> None:
     parser.add_argument("--allow-context-loop", action="store_true", help="Enable condition_on_previous_text.")
     parser.add_argument("--no-compare", action="store_true", help="Skip comparison report.")
     parser.add_argument("--no-proofread-bundle", action="store_true", help="Skip proofreading_prompt.md.")
+    parser.add_argument("--proofread", action="store_true", help="Run optional LLM proofreading after transcription.")
+    parser.add_argument("--llm-backend", default="ollama", choices=list(LLM_BACKENDS.keys()))
+    parser.add_argument("--llm-url", default=None, help="LLM server URL (e.g. http://localhost:11434 or http://localhost:8080/v1).")
+    parser.add_argument("--llm-model", default=None, help="LLM model tag/ID to use for proofreading.")
+    parser.add_argument("--llm-api-key", default=None, help="Optional API key for OpenAI-compatible servers.")
+    parser.add_argument("--llm-chunk-minutes", type=float, default=6.0, help="Chunk size in minutes for LLM proofreading.")
+    parser.add_argument("--llm-pull", action="store_true", help="For Ollama: pull --llm-model if not installed.")
+    parser.add_argument("--no-proofread-srt", action="store_true", help="Skip auto-exporting final_proofread.srt.")
     args = parser.parse_args()
 
     out_dir = args.out_dir or args.audio.resolve().parent
@@ -259,6 +306,14 @@ def main() -> None:
             anti_loop=not args.allow_context_loop,
             make_comparison=not args.no_compare,
             make_proofread_prompt=not args.no_proofread_bundle,
+            run_llm_proofread=args.proofread,
+            llm_backend=args.llm_backend,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+            llm_api_key=args.llm_api_key,
+            llm_chunk_minutes=args.llm_chunk_minutes,
+            llm_pull=args.llm_pull,
+            llm_export_srt=not args.no_proofread_srt,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

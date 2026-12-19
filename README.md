@@ -68,7 +68,41 @@ The GUI displays whether each model is already cached or will be downloaded on f
   --primary-json "Input\my_talk\kb_whisper_large.json" `
   --proofread-txt "Input\my_talk\final_proofread.txt" `
   --out-srt "Input\my_talk\final_proofread.srt"
+
+# Run optional chunked LLM proofreading via Ollama (pulling model if missing)
+.venv\Scripts\python.exe proofread_llm.py `
+  --backend ollama --url http://localhost:11434 --model qwen3.5:9b --pull `
+  --primary-json "Input\my_talk\kb_whisper_large.json" `
+  --secondary-json "Input\my_talk\pianissimo_sv_gpu.json"
+
+# Or via any OpenAI-compatible server (llama.cpp llama-server, LM Studio, vLLM, etc.)
+.venv\Scripts\python.exe proofread_llm.py `
+  --backend openai --url http://localhost:8080/v1 --model my-local-model `
+  --primary-json "Input\my_talk\kb_whisper_large.json"
 ```
+
+## Optional LLM Proofreading (any backend, any VRAM tier)
+
+`proofread_llm.py` uses Python stdlib only (no extra dependencies) and works in both the GUI and CLI:
+
+- **Ollama (`ollama`):** Default URL `http://localhost:11434` — supports listing installed models and on-demand pulling.
+- **OpenAI-compatible (`openai`):** Works with `llama.cpp` `llama-server` (`http://localhost:8080/v1`), LM Studio (`http://localhost:1234/v1`), vLLM, or hosted OpenAI-compatible APIs (optional API key field / `OPENAI_API_KEY`).
+
+Transcripts are processed in **time-aligned chunks** (default 6 min) so smaller models stay faithful without overflowing context windows.
+
+| VRAM / Hardware Tier | Example Model | Approx. Size (Q4) | General Trade-off |
+| --- | --- | ---: | --- |
+| **4 GB VRAM / CPU** | `llama3.2:3b` | ~2.0 GB | Smallest/fastest; basic punctuation & obvious fixes (use 3–4 min chunks) |
+| **6–8 GB VRAM** | `qwen3.5:4b` | ~3.3 GB | Strongest compact multilingual editor for entry GPUs & laptops |
+| **6–8 GB VRAM** | `gemma3:4b` | ~3.3 GB | Fast lightweight alternative with clean sentence flow |
+| **8–10 GB VRAM** | `qwen3:8b` | ~5.2 GB | Balanced 8B model with reliable general grammar and low overhead |
+| **10–12 GB VRAM** | `qwen3.5:9b` | ~6.6 GB | Sweet spot for 12 GB cards — noticeable jump in dual-transcript reconciliation |
+| **12–16 GB VRAM** | `gemma4:12b` | ~8.0 GB | Strong mid-tier phrasing, instruction adherence, and generous context headroom |
+| **20–24 GB VRAM** | `mistral-small` (24B) | ~14–16 GB | Polished editorial prose and natural European-language cadence |
+| **24 GB VRAM** | `qwen3.8:27b` | ~17–18 GB | Top dense all-rounder for subtle grammar and resolving ASR disagreements |
+| **24+ GB VRAM** | `qwen3.6:35b-a3b` | ~20 GB | Fast MoE model with high accuracy (prefer 4–5 min chunks on 24 GB cards) |
+
+> **Tip:** On machines with limited space on `C:`, set `OLLAMA_MODELS` (or LM Studio's model directory) to a drive with free space before pulling larger models.
 
 ## Example Benchmark (35m 40s Swedish talk, RTX 3090)
 

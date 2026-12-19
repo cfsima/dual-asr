@@ -28,6 +28,14 @@ from dual_asr_config import (
     resolve_whisper_repo,
 )
 from export_proofread_srt import align_and_export
+from proofread_llm import (
+    LLM_BACKENDS,
+    LLM_MODEL_CHOICES,
+    LLM_MODEL_SPECS,
+    list_models as llm_list_models,
+    proofread_transcript,
+    pull_ollama_model,
+)
 
 
 class ToolTip:
@@ -97,8 +105,8 @@ class DualAsrApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("dual-asr — Local Speech-to-Text")
-        self.root.geometry("960x700")
-        self.root.minsize(840, 580)
+        self.root.geometry("980x810")
+        self.root.minsize(860, 680)
 
         self.log_queue: queue.Queue[tuple[str, str]] = queue.Queue()
         self.worker_thread: threading.Thread | None = None
@@ -132,6 +140,16 @@ class DualAsrApp:
         self.compare_var = tk.BooleanVar(value=True)
         self.bundle_var = tk.BooleanVar(value=True)
 
+        self.run_llm_var = tk.BooleanVar(value=False)
+        self.llm_backend_choices = [f"{b.key} — {b.label}" for b in LLM_BACKENDS.values()]
+        self.llm_backend_var = tk.StringVar(value=self.llm_backend_choices[0])
+        self.llm_url_var = tk.StringVar(value=LLM_BACKENDS["ollama"].default_url)
+        self.llm_model_var = tk.StringVar(value="qwen3.5:9b")
+        self.llm_api_key_var = tk.StringVar()
+        self.llm_chunk_var = tk.StringVar(value="6")
+        self.llm_srt_var = tk.BooleanVar(value=True)
+        self.llm_status_var = tk.StringVar(value="Not checked")
+
         self.whisper_status_var = tk.StringVar()
         self.secondary_status_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Idle")
@@ -144,7 +162,7 @@ class DualAsrApp:
         outer = ttk.Frame(self.root, padding=12)
         outer.pack(fill=tk.BOTH, expand=True)
         outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(4, weight=1)
+        outer.rowconfigure(5, weight=1)
 
         # --- Files ---
         files_lf = ttk.LabelFrame(outer, text="Input & Output", padding=10)
@@ -239,33 +257,287 @@ class DualAsrApp:
         ttk.Checkbutton(flags_row, text="Comparison report", variable=self.compare_var).pack(side=tk.LEFT, padx=(0, 14))
         ttk.Checkbutton(flags_row, text="Proofreading prompt bundle", variable=self.bundle_var).pack(side=tk.LEFT)
 
+        # --- Proofreading LLM (optional) ---
+        llm_lf = ttk.LabelFrame(outer, text="Proofreading LLM (optional — local Ollama or OpenAI-compatible server)", padding=10)
+        llm_lf.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        llm_lf.columnconfigure(1, weight=1)
+
+        top_llm = ttk.Frame(llm_lf)
+        top_llm.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 4))
+        ttk.Checkbutton(top_llm, text="Run LLM proofreading after transcription", variable=self.run_llm_var).pack(
+            side=tk.LEFT, padx=(0, 14)
+        )
+        ttk.Checkbutton(top_llm, text="Auto-export final_proofread.srt", variable=self.llm_srt_var).pack(
+            side=tk.LEFT, padx=(0, 14)
+        )
+        ttk.Label(top_llm, text="Chunk (min):").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Spinbox(top_llm, from_=2, to=20, textvariable=self.llm_chunk_var, width=4).pack(side=tk.LEFT)
+
+        ttk.Label(llm_lf, text="Backend:").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        backend_cb = ttk.Combobox(
+            llm_lf, textvariable=self.llm_backend_var, values=self.llm_backend_choices, state="readonly", width=44
+        )
+        backend_cb.grid(row=1, column=1, sticky="w", pady=3)
+        backend_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_llm_backend_change())
+        ttk.Label(llm_lf, textvariable=self.llm_status_var, foreground="#555555").grid(
+            row=1, column=2, columnspan=2, sticky="w", padx=(8, 0), pady=3
+        )
+
+        ttk.Label(llm_lf, text="Server URL:").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.llm_url_entry = ttk.Entry(llm_lf, textvariable=self.llm_url_var)
+        self.llm_url_entry.grid(row=2, column=1, sticky="ew", pady=3)
+        ToolTip(
+            self.llm_url_entry,
+            lambda: "Ollama default: http://localhost:11434\nllama.cpp server: http://localhost:8080/v1\nLM Studio: http://localhost:1234/v1",
+        )
+        ttk.Button(llm_lf, text="Check Server", command=self._check_llm_server).grid(
+            row=2, column=2, padx=(6, 4), pady=3
+        )
+        self.llm_pull_btn = ttk.Button(llm_lf, text="Pull (Ollama)", command=self._pull_llm_model)
+        self.llm_pull_btn.grid(row=2, column=3, pady=3)
+
+        ttk.Label(llm_lf, text="Model:").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=3)
+        model_row = ttk.Frame(llm_lf)
+        model_row.grid(row=3, column=1, sticky="ew", pady=3)
+        model_row.columnconfigure(0, weight=1)
+        self.llm_model_cb = ttk.Combobox(model_row, textvariable=self.llm_model_var, values=LLM_MODEL_CHOICES)
+        self.llm_model_cb.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.llm_info_btn = ttk.Button(model_row, text="?", width=3, command=self._show_llm_model_modal)
+        self.llm_info_btn.grid(row=0, column=1)
+        ToolTip(self.llm_model_cb, lambda: self._llm_tooltip_text(self.llm_model_var.get().strip()))
+        ToolTip(self.llm_info_btn, lambda: self._llm_tooltip_text(self.llm_model_var.get().strip()))
+
+        key_frame = ttk.Frame(llm_lf)
+        key_frame.grid(row=3, column=2, columnspan=2, sticky="e", padx=(6, 0), pady=3)
+        ttk.Label(key_frame, text="API key:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(key_frame, textvariable=self.llm_api_key_var, show="*", width=16).pack(side=tk.LEFT)
+
         # --- Buttons ---
         btn_row = ttk.Frame(outer)
-        btn_row.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        btn_row.grid(row=4, column=0, sticky="ew", pady=(0, 8))
         self.start_btn = ttk.Button(btn_row, text="Start Transcription", command=self._start)
         self.start_btn.pack(side=tk.LEFT, padx=(0, 8))
         self.stop_btn = ttk.Button(btn_row, text="Stop", command=self._stop, state=tk.DISABLED)
-        self.stop_btn.pack(side=tk.LEFT, padx=(0, 16))
+        self.stop_btn.pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Button(btn_row, text="Proofread Existing...", command=self._proofread_existing).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(btn_row, text="Export Proofread SRT...", command=self._export_srt).pack(side=tk.LEFT, padx=(0, 8))
         ttk.Button(btn_row, text="Open Output Folder", command=self._open_out_dir).pack(side=tk.LEFT)
 
         # --- Log pane ---
         log_lf = ttk.LabelFrame(outer, text="Log", padding=6)
-        log_lf.grid(row=4, column=0, sticky="nsew")
+        log_lf.grid(row=5, column=0, sticky="nsew")
         log_lf.columnconfigure(0, weight=1)
         log_lf.rowconfigure(0, weight=1)
 
         self.log_text = scrolledtext.ScrolledText(
-            log_lf, wrap=tk.WORD, font=("Consolas", 9), state=tk.DISABLED, height=16
+            log_lf, wrap=tk.WORD, font=("Consolas", 9), state=tk.DISABLED, height=13
         )
         self.log_text.grid(row=0, column=0, sticky="nsew")
 
         # --- Status bar ---
         status_bar = ttk.Label(outer, textvariable=self.status_var, relief=tk.SUNKEN, anchor="w", padding=(6, 2))
-        status_bar.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        status_bar.grid(row=6, column=0, sticky="ew", pady=(6, 0))
 
     def _lang_code(self) -> str:
         return self.lang_var.get().split(" — ", 1)[0].strip()
+
+    def _llm_backend_key(self) -> str:
+        return self.llm_backend_var.get().split(" — ", 1)[0].strip()
+
+    def _on_llm_backend_change(self) -> None:
+        key = self._llm_backend_key()
+        defaults = {b.default_url for b in LLM_BACKENDS.values()}
+        cur_url = self.llm_url_var.get().strip().rstrip("/")
+        if not cur_url or cur_url in defaults:
+            self.llm_url_var.set(LLM_BACKENDS[key].default_url)
+        self.llm_pull_btn.configure(state=tk.NORMAL if key == "ollama" else tk.DISABLED)
+        self.llm_status_var.set("Not checked")
+
+    def _llm_tooltip_text(self, model_id: str) -> str:
+        spec = LLM_MODEL_SPECS.get(model_id)
+        if not spec:
+            return (
+                f"Custom LLM model: {model_id or '(empty)'}\n"
+                "Click Check Server to populate available models, or click ? for VRAM tier guidance."
+            )
+        return (
+            f"{spec.display_name} ({spec.vram_tier})\n"
+            f"Size: {spec.size_label} | Developer: {spec.developer}\n"
+            f"{spec.summary}\n"
+            "(Click ? for full comparison & notes)"
+        )
+
+    def _show_llm_model_modal(self) -> None:
+        model_id = self.llm_model_var.get().strip()
+        spec = LLM_MODEL_SPECS.get(model_id)
+
+        win = tk.Toplevel(self.root)
+        win.title(f"Proofreading LLM Info — {spec.display_name if spec else model_id or 'VRAM Guide'}")
+        win.transient(self.root)
+        win.grab_set()
+        win.resizable(False, False)
+
+        frame = ttk.Frame(win, padding=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+
+        if spec:
+            info_rows = [
+                ("Selected Model", spec.display_name),
+                ("Model ID / Tag", spec.model_id),
+                ("Developer", spec.developer),
+                ("Recommended VRAM", spec.vram_tier),
+                ("Approx. Size", spec.size_label),
+                ("Summary", spec.summary),
+                ("Notes", spec.notes),
+            ]
+            for r_idx, (label, val) in enumerate(info_rows):
+                ttk.Label(frame, text=f"{label}:", font=("Segoe UI", 9, "bold")).grid(
+                    row=r_idx, column=0, sticky="nw", padx=(0, 10), pady=2
+                )
+                ttk.Label(frame, text=val, wraplength=440, justify=tk.LEFT).grid(row=r_idx, column=1, sticky="w", pady=2)
+            next_row = len(info_rows)
+        else:
+            ttk.Label(
+                frame,
+                text=f"Custom model '{model_id or '(none)'}'.\nEnter any Ollama tag or OpenAI-compatible model ID exposed by your server.",
+                wraplength=540,
+                justify=tk.LEFT,
+            ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+            next_row = 1
+
+        ttk.Separator(frame, orient=tk.HORIZONTAL).grid(row=next_row, column=0, columnspan=2, sticky="ew", pady=10)
+        ttk.Label(frame, text="Suggested local models by VRAM tier (general, any language):", font=("Segoe UI", 9, "bold")).grid(
+            row=next_row + 1, column=0, columnspan=2, sticky="w", pady=(0, 4)
+        )
+        tier_lines = [
+            f"• {m.vram_tier:<15} {m.model_id:<17} ({m.size_label}) — {m.summary}"
+            for m in LLM_MODEL_SPECS.values()
+        ]
+        ttk.Label(frame, text="\n".join(tier_lines), wraplength=600, justify=tk.LEFT, font=("Segoe UI", 8)).grid(
+            row=next_row + 2, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+
+        ttk.Button(frame, text="Close", command=win.destroy).grid(row=next_row + 3, column=1, sticky="e")
+
+        win.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+        py = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, px)}+{max(0, py)}")
+
+    def _check_llm_server(self) -> None:
+        backend = self._llm_backend_key()
+        url = self.llm_url_var.get().strip()
+        api_key = self.llm_api_key_var.get().strip() or None
+        self.llm_status_var.set("Checking...")
+
+        def worker() -> None:
+            try:
+                found = llm_list_models(backend, url, api_key=api_key, timeout=5.0)
+                combined = list(dict.fromkeys(found + LLM_MODEL_CHOICES))
+                self.root.after(0, lambda: self.llm_model_cb.configure(values=combined))
+                if found:
+                    msg = f"Connected ({len(found)} model(s))"
+                    self.log_queue.put(("log", f"LLM server ({backend} @ {url}) models: {', '.join(found)}"))
+                    if not self.llm_model_var.get().strip() or (
+                        backend == "openai" and self.llm_model_var.get().strip() not in found
+                    ):
+                        self.root.after(0, lambda: self.llm_model_var.set(found[0]))
+                else:
+                    msg = "Connected (0 models listed)"
+                    self.log_queue.put(("log", f"LLM server ({backend} @ {url}) reachable, no models listed."))
+                self.root.after(0, lambda: self.llm_status_var.set(msg))
+            except Exception as exc:
+                self.root.after(0, lambda: self.llm_status_var.set("Unreachable"))
+                self.log_queue.put(("log", f"LLM server check failed: {exc}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pull_llm_model(self) -> None:
+        if self._llm_backend_key() != "ollama":
+            messagebox.showinfo("Pull Model", "On-demand pulling is only supported for the Ollama backend.")
+            return
+        model = self.llm_model_var.get().strip()
+        url = self.llm_url_var.get().strip()
+        if not model:
+            messagebox.showwarning("Pull Model", "Enter an Ollama model tag first (e.g. qwen3.5:9b).")
+            return
+        self.llm_pull_btn.configure(state=tk.DISABLED)
+        self.status_var.set(f"Pulling Ollama model {model}...")
+
+        def worker() -> None:
+            try:
+                pull_ollama_model(url, model, log=lambda msg: self.log_queue.put(("log", msg)))
+                self.log_queue.put(("status", f"Pulled {model}"))
+            except Exception as exc:
+                self.log_queue.put(("log", f"ERROR pulling {model}: {exc}"))
+                self.log_queue.put(("status", "Pull failed"))
+            finally:
+                self.root.after(0, lambda: self.llm_pull_btn.configure(state=tk.NORMAL))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _proofread_existing(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            return
+        init_dir = self.out_dir_var.get().strip() or str(Path.cwd())
+        primary = filedialog.askopenfilename(
+            title="Select primary transcript (.json recommended, or .txt)",
+            initialdir=init_dir,
+            filetypes=[("JSON or TXT", "*.json *.txt"), ("All files", "*.*")],
+        )
+        if not primary:
+            return
+        secondary = filedialog.askopenfilename(
+            title="Select optional secondary transcript (.json or .txt — Cancel to skip)",
+            initialdir=str(Path(primary).parent),
+            filetypes=[("JSON or TXT", "*.json *.txt"), ("All files", "*.*")],
+        )
+        p_path = Path(primary)
+        s_path = Path(secondary) if secondary else None
+        p_json = p_path if p_path.suffix.lower() == ".json" else (p_path.with_suffix(".json") if p_path.with_suffix(".json").is_file() else None)
+        p_txt = p_path if p_path.suffix.lower() == ".txt" else (p_path.with_suffix(".txt") if p_path.with_suffix(".txt").is_file() else None)
+        s_json = (s_path if s_path.suffix.lower() == ".json" else (s_path.with_suffix(".json") if s_path.with_suffix(".json").is_file() else None)) if s_path else None
+        s_txt = (s_path if s_path.suffix.lower() == ".txt" else (s_path.with_suffix(".txt") if s_path.with_suffix(".txt").is_file() else None)) if s_path else None
+
+        try:
+            chunk_mins = float(self.llm_chunk_var.get().strip() or "6")
+        except ValueError:
+            chunk_mins = 6.0
+
+        self.cancel_flag = False
+        self.start_btn.configure(state=tk.DISABLED)
+        self.stop_btn.configure(state=tk.NORMAL)
+
+        kwargs = {
+            "out_dir": p_path.parent,
+            "backend": self._llm_backend_key(),
+            "base_url": self.llm_url_var.get().strip(),
+            "model": self.llm_model_var.get().strip(),
+            "primary_json": p_json,
+            "primary_txt": p_txt,
+            "secondary_json": s_json,
+            "secondary_txt": s_txt,
+            "language": self._lang_code(),
+            "prompt_hint": self.prompt_var.get().strip() or None,
+            "chunk_minutes": chunk_mins,
+            "api_key": self.llm_api_key_var.get().strip() or None,
+            "export_srt": self.llm_srt_var.get(),
+            "log": lambda msg: self.log_queue.put(("log", msg)),
+            "status": lambda msg: self.log_queue.put(("status", msg)),
+            "stop_requested": lambda: self.cancel_flag,
+        }
+
+        def runner() -> None:
+            try:
+                res = proofread_transcript(**kwargs)
+                self.log_queue.put(("done", "cancelled" if res.get("cancelled") else "ok"))
+            except Exception as exc:
+                self.log_queue.put(("log", f"ERROR: {exc}"))
+                self.log_queue.put(("status", f"Error: {exc}"))
+                self.log_queue.put(("done", "error"))
+
+        self.worker_thread = threading.Thread(target=runner, daemon=True)
+        self.worker_thread.start()
 
     def _tooltip_text(self, model_id: str, kind: str) -> str:
         if not model_id:
@@ -478,6 +750,11 @@ class DualAsrApp:
         self.status_var.set("Starting...")
         self._append_log(f"\n--- Starting job: {audio_path.name} ({self._lang_code()}) ---\n")
 
+        try:
+            chunk_mins = float(self.llm_chunk_var.get().strip() or "6")
+        except ValueError:
+            chunk_mins = 6.0
+
         kwargs = {
             "audio": audio_path,
             "out_dir": out_dir,
@@ -493,6 +770,13 @@ class DualAsrApp:
             "anti_loop": self.anti_loop_var.get(),
             "make_comparison": self.compare_var.get(),
             "make_proofread_prompt": self.bundle_var.get(),
+            "run_llm_proofread": self.run_llm_var.get(),
+            "llm_backend": self._llm_backend_key(),
+            "llm_url": self.llm_url_var.get().strip() or None,
+            "llm_model": self.llm_model_var.get().strip() or None,
+            "llm_api_key": self.llm_api_key_var.get().strip() or None,
+            "llm_chunk_minutes": chunk_mins,
+            "llm_export_srt": self.llm_srt_var.get(),
             "hf_home": Path(self.hf_home_var.get().strip() or str(DEFAULT_HF_HOME)),
             "log": lambda msg: self.log_queue.put(("log", msg)),
             "status": lambda msg: self.log_queue.put(("status", msg)),
